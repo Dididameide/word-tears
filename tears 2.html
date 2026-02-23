@@ -1,0 +1,453 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Letter Tears</title>
+  <style>
+    * { margin: 0; padding: 0; box-sizing: border-box; }
+
+    body {
+      background: #000;
+      overflow: hidden;
+      width: 100vw;
+      height: 100vh;
+      font-family: 'Courier New', monospace;
+    }
+
+    /* 全屏画布 */
+    #canvas {
+      display: block;
+      width: 100vw;
+      height: 100vh;
+      cursor: crosshair;
+    }
+
+    /* 启动遮罩 */
+    #start-screen {
+      position: fixed;
+      inset: 0;
+      background: #000;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      gap: 32px;
+      z-index: 100;
+    }
+
+    #start-screen h1 {
+      font-family: 'Courier New', monospace;
+      font-size: clamp(2rem, 5vw, 4rem);
+      font-weight: 400;
+      color: #fff;
+      letter-spacing: 0.3em;
+      text-transform: uppercase;
+    }
+
+    #start-screen p {
+      font-family: 'Courier New', monospace;
+      color: #555;
+      font-size: 0.85rem;
+      letter-spacing: 0.15em;
+      text-align: center;
+      line-height: 2;
+      max-width: 420px;
+    }
+
+    #btn-start {
+      background: transparent;
+      border: 1px solid #fff;
+      color: #fff;
+      font-family: 'Courier New', monospace;
+      font-size: 0.9rem;
+      letter-spacing: 0.3em;
+      padding: 14px 48px;
+      cursor: pointer;
+      transition: background 0.2s, color 0.2s;
+    }
+    #btn-start:hover {
+      background: #fff;
+      color: #000;
+    }
+
+    /* 加载提示（启动后摄像头就绪前） */
+    #loading {
+      position: fixed;
+      inset: 0;
+      background: #000;
+      display: none;
+      align-items: center;
+      justify-content: center;
+      z-index: 90;
+    }
+    #loading span {
+      color: #444;
+      font-family: 'Courier New', monospace;
+      letter-spacing: 0.3em;
+      font-size: 0.85rem;
+      animation: blink 1.1s infinite;
+    }
+    @keyframes blink { 0%,100%{opacity:1} 50%{opacity:0.2} }
+  </style>
+</head>
+<body>
+
+  <canvas id="canvas"></canvas>
+
+  <div id="start-screen">
+    <h1>Letter Tears</h1>
+    <p>
+      speak in english<br>
+      your words will fall<br>
+      from your eyes
+    </p>
+    <button id="btn-start">START</button>
+  </div>
+
+  <div id="loading">
+    <span>LOADING MODEL ...</span>
+  </div>
+
+  <!-- MediaPipe -->
+  <script src="https://cdn.jsdelivr.net/npm/@mediapipe/camera_utils/camera_utils.js" crossorigin="anonymous"></script>
+  <script src="https://cdn.jsdelivr.net/npm/@mediapipe/drawing_utils/drawing_utils.js" crossorigin="anonymous"></script>
+  <script src="https://cdn.jsdelivr.net/npm/@mediapipe/face_mesh/face_mesh.js" crossorigin="anonymous"></script>
+
+<script>
+'use strict';
+
+// ── DOM ──────────────────────────────────────────────────────────────────────
+const canvas      = document.getElementById('canvas');
+const ctx         = canvas.getContext('2d');
+const startScreen = document.getElementById('start-screen');
+const loadingEl   = document.getElementById('loading');
+const btnStart    = document.getElementById('btn-start');
+const video       = document.createElement('video');
+video.setAttribute('playsinline', '');
+video.muted = true;
+
+// ── 配置 ──────────────────────────────────────────────────────────────────────
+const FONT_SIZE    = 26;           // 字母大小 px
+const FONT_FACE    = `bold ${FONT_SIZE}px "Courier New", monospace`;
+const GRID         = 18;           // 列宽（用于堆积计算）
+const GRAVITY      = 0.38;
+const MAX_VY       = 15;
+const SPAWN_MS     = 140;          // 每个字母出现间隔 ms
+const MAX_PARTS    = 700;
+
+// EXIT 按钮（画布坐标，相对于左上角）
+const EXIT = { x1: 22, y1: 20, x2: 118, y2: 58 };
+
+// ── 状态 ──────────────────────────────────────────────────────────────────────
+let running     = false;
+let eyeLeft     = null;    // { x, y } canvas px
+let eyeRight    = null;
+let mpCamera    = null;
+let recognition = null;
+
+const particles  = [];
+const charQueue  = [];    // 待生成的字母
+const stackTop   = {};    // 列key → 当前堆顶 y（px）
+let   lastSpawn  = 0;
+
+// FPS
+let fpsPrev = performance.now(), fpsCount = 0, fpsCur = 0;
+
+// ── 画布尺寸同步 ──────────────────────────────────────────────────────────────
+function resizeCanvas() {
+  canvas.width  = window.innerWidth;
+  canvas.height = window.innerHeight;
+  // 重置堆积（分辨率变化时清除）
+  for (const k in stackTop) delete stackTop[k];
+}
+window.addEventListener('resize', resizeCanvas);
+resizeCanvas();
+
+// ── 粒子类 ────────────────────────────────────────────────────────────────────
+class Letter {
+  constructor(x, y, ch) {
+    this.x       = x;          // 固定在眼睛正下方，不随机散布
+    this.y       = y;
+    this.ch      = ch;
+    this.vx      = 0;          // 不水平漂移，保持竖直线性下落
+    this.vy      = 4.0;        // 统一初速度，流畅连续感
+    this.settled = false;
+    this.alpha   = 0;
+  }
+
+  colKey() { return Math.round(this.x / GRID); }
+
+  groundY() {
+    const k = this.colKey();
+    return stackTop[k] !== undefined
+      ? stackTop[k]
+      : canvas.height - 30;
+  }
+
+  update() {
+    if (this.alpha < 1) this.alpha = Math.min(1, this.alpha + 0.14);
+    if (this.settled) return;
+
+    this.vy = Math.min(this.vy + GRAVITY, MAX_VY);
+    this.y += this.vy;
+    // vx 固定为 0，不做水平更新
+
+    const gy = this.groundY();
+    if (this.y >= gy) {
+      this.y       = gy;
+      this.settled = true;
+      const k      = this.colKey();
+      stackTop[k]  = gy - FONT_SIZE * 0.92;
+    }
+  }
+
+  draw() {
+    ctx.save();
+    ctx.globalAlpha  = this.alpha;
+    ctx.font         = FONT_FACE;
+    ctx.fillStyle    = '#ffffff';
+    ctx.textAlign    = 'center';
+    ctx.textBaseline = 'bottom';
+    // 已定格的字母加轻微辉光
+    if (this.settled) {
+      ctx.shadowBlur  = 6;
+      ctx.shadowColor = 'rgba(255,255,255,0.4)';
+    } else {
+      ctx.shadowBlur  = 10;
+      ctx.shadowColor = 'rgba(255,255,255,0.7)';
+    }
+    ctx.fillText(this.ch, this.x, this.y);
+    ctx.restore();
+  }
+}
+
+// ── 粒子生成 ──────────────────────────────────────────────────────────────────
+function spawnNext() {
+  const now = performance.now();
+  if (!charQueue.length || now - lastSpawn < SPAWN_MS) return;
+
+  const { ch, idx } = charQueue.shift();
+  lastSpawn = now;
+
+  // 交替左右眼，无眼睛时居中
+  let eye = (idx % 2 === 0 ? eyeLeft : eyeRight)
+         || eyeLeft || eyeRight
+         || { x: canvas.width / 2, y: canvas.height * 0.32 };
+
+  // 直接从瞳孔下方出发，无 Y 轴错落 → 字母一颗接一颗线性连续掉落
+  particles.push(new Letter(eye.x, eye.y, ch));
+}
+
+// 粒子上限管理：移除最旧的已定格粒子
+function trimParticles() {
+  if (particles.length <= MAX_PARTS) return;
+  const settled = particles.filter(p =>  p.settled);
+  const moving  = particles.filter(p => !p.settled);
+  // 重建 stackTop
+  const keep = settled.slice(-(MAX_PARTS / 2)) .concat(moving);
+  particles.length = 0;
+  particles.push(...keep);
+  for (const k in stackTop) delete stackTop[k];
+  for (const p of keep) {
+    if (!p.settled) continue;
+    const k = p.colKey();
+    if (stackTop[k] === undefined || p.y < stackTop[k]) stackTop[k] = p.y;
+  }
+}
+
+// ── 绘制 EXIT 按钮 ────────────────────────────────────────────────────────────
+function drawExitButton() {
+  ctx.save();
+  ctx.strokeStyle = '#fff';
+  ctx.lineWidth   = 1.5;
+  ctx.strokeRect(EXIT.x1, EXIT.y1, EXIT.x2 - EXIT.x1, EXIT.y2 - EXIT.y1);
+  ctx.font        = '13px "Courier New", monospace';
+  ctx.fillStyle   = '#fff';
+  ctx.textAlign   = 'center';
+  ctx.textBaseline = 'middle';
+  ctx.fillText('EXIT',
+    (EXIT.x1 + EXIT.x2) / 2,
+    (EXIT.y1 + EXIT.y2) / 2);
+  ctx.restore();
+}
+
+// ── MediaPipe Face Mesh ───────────────────────────────────────────────────────
+const faceMesh = new FaceMesh({
+  locateFile: f => `https://cdn.jsdelivr.net/npm/@mediapipe/face_mesh/${f}`
+});
+faceMesh.setOptions({
+  maxNumFaces: 1,
+  refineLandmarks: true,
+  minDetectionConfidence: 0.5,
+  minTrackingConfidence:  0.5,
+});
+
+faceMesh.onResults(results => {
+  const W = canvas.width, H = canvas.height;
+
+  // 镜像绘制摄像头画面
+  ctx.save();
+  ctx.translate(W, 0);
+  ctx.scale(-1, 1);
+  ctx.drawImage(results.image, 0, 0, W, H);
+  ctx.restore();
+
+  // 获取眼睛坐标（不绘制任何标记，保持画面干净）
+  // 使用虹膜关键点 468（左虹膜中心）/ 473（右虹膜中心），需 refineLandmarks=true
+  // 向下偏移 PUPIL_OFFSET_Y 像素，让眼泪从瞳孔下缘流出
+  const PUPIL_OFFSET_Y = 14;
+  if (results.multiFaceLandmarks?.length) {
+    const lm = results.multiFaceLandmarks[0];
+    const l  = lm[468], r = lm[473];
+    // 镜像修正：x → 1-x
+    eyeLeft  = { x: (1 - l.x) * W, y: l.y * H + PUPIL_OFFSET_Y };
+    eyeRight = { x: (1 - r.x) * W, y: r.y * H + PUPIL_OFFSET_Y };
+  } else {
+    eyeLeft = eyeRight = null;
+  }
+
+  // 粒子生成 / 更新 / 绘制
+  spawnNext();
+  trimParticles();
+  for (const p of particles) { p.update(); p.draw(); }
+
+  // EXIT 按钮
+  drawExitButton();
+
+  // FPS（左下角极简显示）
+  fpsCount++;
+  const now = performance.now();
+  if (now - fpsPrev >= 800) {
+    fpsCur  = Math.round(fpsCount * 1000 / (now - fpsPrev));
+    fpsCount = 0;
+    fpsPrev  = now;
+  }
+  ctx.save();
+  ctx.font        = '11px "Courier New", monospace';
+  ctx.fillStyle   = 'rgba(255,255,255,0.2)';
+  ctx.textAlign   = 'left';
+  ctx.textBaseline = 'bottom';
+  ctx.fillText(`${fpsCur} fps`, 22, H - 14);
+  ctx.restore();
+});
+
+// ── Web Speech API（英文持续识别） ────────────────────────────────────────────
+function startSpeech() {
+  const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
+  if (!SR) { console.warn('SpeechRecognition not supported'); return; }
+
+  recognition = new SR();
+  recognition.lang            = 'en-US';
+  recognition.continuous      = true;
+  recognition.interimResults  = false;
+  recognition.maxAlternatives = 1;
+
+  recognition.onresult = e => {
+    for (let i = e.resultIndex; i < e.results.length; i++) {
+      if (!e.results[i].isFinal) continue;
+      const words = e.results[i][0].transcript.trim().split(/\s+/);
+      for (const word of words) {
+        const letters = [...word.toUpperCase()].filter(c => /[A-Z]/.test(c));
+        letters.forEach((ch, idx) => charQueue.push({ ch, idx }));
+      }
+    }
+  };
+
+  recognition.onerror = e => {
+    if (e.error !== 'no-speech') console.warn('speech error:', e.error);
+  };
+
+  // 自动重启，保持持续监听
+  recognition.onend = () => {
+    if (running) { try { recognition.start(); } catch (_) {} }
+  };
+
+  recognition.start();
+}
+
+// ── 鼠标交互 ──────────────────────────────────────────────────────────────────
+canvas.addEventListener('click', e => {
+  if (!running) return;
+  const rect = canvas.getBoundingClientRect();
+  // 因为 CSS 将 canvas 拉伸到 100vw/100vh，需换算到 canvas 实际坐标
+  const scaleX = canvas.width  / rect.width;
+  const scaleY = canvas.height / rect.height;
+  const cx = (e.clientX - rect.left) * scaleX;
+  const cy = (e.clientY - rect.top)  * scaleY;
+
+  if (cx >= EXIT.x1 && cx <= EXIT.x2 && cy >= EXIT.y1 && cy <= EXIT.y2) {
+    stopAll();
+  }
+});
+
+// 键盘退出
+document.addEventListener('keydown', e => {
+  if (!running) return;
+  if (e.key === 'q' || e.key === 'Q' || e.key === 'Escape') stopAll();
+});
+
+// ── 启动 ──────────────────────────────────────────────────────────────────────
+btnStart.addEventListener('click', async () => {
+  startScreen.style.display = 'none';
+  loadingEl.style.display   = 'flex';
+
+  // 尝试进入浏览器全屏
+  try { await document.documentElement.requestFullscreen(); } catch (_) {}
+
+  try {
+    const stream = await navigator.mediaDevices.getUserMedia({
+      video: { width: { ideal: 1280 }, height: { ideal: 720 }, facingMode: 'user' },
+      audio: false,
+    });
+    video.srcObject = stream;
+    await video.play();
+
+    mpCamera = new Camera(video, {
+      onFrame: async () => { await faceMesh.send({ image: video }); },
+      width:  1280,
+      height: 720,
+    });
+    await mpCamera.start();
+
+    running = true;
+    loadingEl.style.display = 'none';
+
+    startSpeech();
+
+  } catch (err) {
+    loadingEl.style.display = 'none';
+    startScreen.style.display = 'flex';
+    btnStart.textContent = err.name === 'NotAllowedError'
+      ? 'PERMISSION DENIED — RETRY'
+      : 'ERROR — RETRY';
+  }
+});
+
+// ── 停止 ──────────────────────────────────────────────────────────────────────
+function stopAll() {
+  running = false;
+
+  try { recognition?.stop(); } catch (_) {}
+
+  mpCamera?.stop();
+  mpCamera = null;
+
+  (video.srcObject?.getTracks() || []).forEach(t => t.stop());
+  video.srcObject = null;
+
+  ctx.clearRect(0, 0, canvas.width, canvas.height);
+  particles.length = 0;
+  charQueue.length = 0;
+  for (const k in stackTop) delete stackTop[k];
+  eyeLeft = eyeRight = null;
+
+  try { document.exitFullscreen(); } catch (_) {}
+
+  // 重置到启动画面
+  btnStart.textContent      = 'START';
+  startScreen.style.display = 'flex';
+}
+</script>
+</body>
+</html>
